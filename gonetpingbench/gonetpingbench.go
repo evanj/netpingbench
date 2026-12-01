@@ -58,6 +58,7 @@ func main() {
 	tcpNewConnectionPerRequest := flag.Bool("tcpNewConnectionPerRequest", false,
 		"use a new TCP connection for each request")
 	tls := flag.Bool("tls", false, "generate a self-signed TLS certificate and test TLS")
+	protocol := flag.String("protocol", "all", "client protocol to benchmark: all, tcp, or grpc")
 	grpcPort := flag.Int("grpcPort", 8002, "port for gRPC echo requests")
 	runDuration := flag.Duration("runDuration", 10*time.Second, "time to run the throughput test")
 	remoteAddr := flag.String("remoteAddr", "",
@@ -70,6 +71,10 @@ func main() {
 	grpcChannelsEnd := flag.Int("grpcChannelsEnd", 0,
 		"If set: sweep [grpcChannels, grpcChannelsEnd] gRPC channels, doubling each time")
 	flag.Parse()
+	if *protocol != "all" && *protocol != "tcp" && *protocol != "grpc" {
+		fmt.Fprintf(os.Stderr, "ERROR: --protocol=%q; must be all, tcp, or grpc\n", *protocol)
+		os.Exit(1)
+	}
 
 	if *remoteAddr == "" {
 		err := runServers(*listenAddr, *tcpPort, *grpcPort, *tls)
@@ -111,18 +116,30 @@ func main() {
 		*grpcChannelsEnd = *grpcChannels
 	}
 
-	// TCP test: need separate connections for each thread
-	runTCPThroughputBenchmark(
-		*remoteAddr, *tcpPort, *tls, *throughputThreads, *throughputThreadsEnd, *runDuration,
-		"tcp", *tcpNewConnectionPerRequest)
-	if *otherTCPPort != 0 {
-		runTCPThroughputBenchmark(
-			*remoteAddr, *otherTCPPort, *tls, *throughputThreads, *throughputThreadsEnd, *runDuration,
-			"other_tcp", *tcpNewConnectionPerRequest)
+	if *protocol == "all" || *protocol == "tcp" {
+		if err := runTCPThroughputBenchmark(
+			*remoteAddr, *tcpPort, *tls, *throughputThreads, *throughputThreadsEnd, *runDuration,
+			"tcp", *tcpNewConnectionPerRequest); err != nil {
+			slog.Error("TCP benchmark failed", "error", err)
+			os.Exit(1)
+		}
+		if *otherTCPPort != 0 {
+			if err := runTCPThroughputBenchmark(
+				*remoteAddr, *otherTCPPort, *tls, *throughputThreads, *throughputThreadsEnd, *runDuration,
+				"other_tcp", *tcpNewConnectionPerRequest); err != nil {
+				slog.Error("other TCP benchmark failed", "error", err)
+				os.Exit(1)
+			}
+		}
 	}
 
-	runGRPCThroughputBenchmark(*remoteAddr, *grpcPort, *tls,
-		*throughputThreads, *throughputThreadsEnd, *runDuration, *grpcChannels, *grpcChannelsEnd)
+	if *protocol == "all" || *protocol == "grpc" {
+		if err := runGRPCThroughputBenchmark(*remoteAddr, *grpcPort, *tls,
+			*throughputThreads, *throughputThreadsEnd, *runDuration, *grpcChannels, *grpcChannelsEnd); err != nil {
+			slog.Error("gRPC benchmark failed", "error", err)
+			os.Exit(1)
+		}
+	}
 }
 
 func runTCPThroughputBenchmark(
