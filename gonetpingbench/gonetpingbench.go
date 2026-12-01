@@ -327,22 +327,30 @@ type tcpEchoClient struct {
 	conn                    net.Conn
 	buf                     []byte
 	addrWithPort            string
+	tlsEnabled              bool
 	newConnectionPerRequest bool
 }
 
 func newTCPEchoClient(addr string, port int, tlsEnabled bool, tcpNewConnectionPerRequest bool) (*tcpEchoClient, error) {
-	addrWithPort := addr + ":" + strconv.Itoa(port)
-	var conn net.Conn
-	var err error
-	if tlsEnabled {
-		conn, err = tls.Dial("tcp", addrWithPort, &tls.Config{InsecureSkipVerify: true})
-	} else {
-		conn, err = net.Dial("tcp", addrWithPort)
+	client := &tcpEchoClient{
+		buf:                     make([]byte, 0, tcpInitialBufferBytes),
+		addrWithPort:            addr + ":" + strconv.Itoa(port),
+		tlsEnabled:              tlsEnabled,
+		newConnectionPerRequest: tcpNewConnectionPerRequest,
 	}
+	conn, err := client.dial()
 	if err != nil {
 		return nil, err
 	}
-	return &tcpEchoClient{conn, make([]byte, 0, tcpInitialBufferBytes), addrWithPort, tcpNewConnectionPerRequest}, nil
+	client.conn = conn
+	return client, nil
+}
+
+func (c *tcpEchoClient) dial() (net.Conn, error) {
+	if c.tlsEnabled {
+		return tls.Dial("tcp", c.addrWithPort, &tls.Config{InsecureSkipVerify: true})
+	}
+	return net.Dial("tcp", c.addrWithPort)
 }
 
 func (c *tcpEchoClient) Echo(ctx context.Context, message string) error {
@@ -371,7 +379,7 @@ func (c *tcpEchoClient) Echo(ctx context.Context, message string) error {
 		if err != nil {
 			return err
 		}
-		conn, err := net.Dial("tcp", c.addrWithPort)
+		conn, err := c.dial()
 		if err != nil {
 			return err
 		}
