@@ -10,11 +10,16 @@ pedantic = "deny"
 style = "deny"
 
 [dependencies]
+async-stream = "0.3"
 clap = { version = "4", features = ["derive"] }
 libc = "0"
 prost = "0.14"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
+rustls = "0.23"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
-tonic = "0.14"
+tokio-rustls = "0.26"
+tokio-stream = { version = "0.1", features = ["net"] }
+tonic = { version = "0.14", features = ["tls-aws-lc", "tls-connect-info"] }
 tonic-prost = "0.14"
 
 [build-dependencies]

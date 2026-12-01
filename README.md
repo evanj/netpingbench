@@ -3,6 +3,36 @@
 This is an attempt to compare "out of the box" performance for small network request/response using TCP and gRPC in Go and Rust, on a modest cloud server: 8 cores/16 threads. I used AMD's latest CPU: AMD EPYC 9004 series, which uses Zen4 or Zen4c cores (aka AMD 4th generation, specifically Google Cloud's C3D machine type). My understanding is that as of 2024-06, this is the CPU with the best single core performance, so I'm hoping this is representative of what systems will look like over the next few years. This benchmark is a client/server "echo": where the client sends a small amount of data in a request, and the server sends it back. It should test how efficiently these runtimes use the operating system, since nearly all the CPU time is spent doing network I/O.
 
 
+## Rust TLS
+
+Pass `--tls` to enable TLS on all three Rust listeners (threaded TCP on 8003,
+Tokio TCP on 8004, and gRPC on 8005). One self-signed ECDSA P-256 certificate is
+generated at startup and shared by the listeners. No certificate files are needed.
+
+```sh
+cargo run --release -- --tls
+# In another terminal; add --otherTCPPort=8004 to also measure Tokio TCP:
+go run ./gonetpingbench --remoteAddr=127.0.0.1 --tcpPort=8003 --grpcPort=8005 --tls
+```
+
+For separate VMs, bind the Rust listeners to the server's reachable interface
+using the existing listen-address flags and pass that IP as the Go client's
+`--remoteAddr`. The Go benchmark client accepts the self-signed certificate
+without verifying its issuer or hostname, so it also works with an arbitrary
+server IP. This measures encryption overhead without server authentication.
+
+TLS uses Rustls with AWS-LC and its default protocol versions/cipher suites.
+The server follows the client's cipher preference order. The Go client prefers
+TLS 1.3 AES-128-GCM when AES hardware is available and ChaCha20-Poly1305 otherwise;
+no cipher profile flag is needed. Each listener logs the TLS version, cipher,
+and ALPN of its first successful handshake. Omit `--tls` for plaintext.
+
+## Automated localhost sweeps
+
+See [run_localhost_bench](run_localhost_bench/README.md) to run reproducible Go/Rust,
+TLS on/off, TCP/gRPC sweeps with a 4-server-CPU / 12-client-CPU split and generate
+interactive reports. The Go client supports `--protocol=all|tcp|grpc` for focused runs.
+
 ## Results Summary
 
 * Max TCP echo throughput: 1250k reqs/sec using Rust async tokio; 1140k reqs/sec using Go; 1000k reqs/sec using Rust threads.

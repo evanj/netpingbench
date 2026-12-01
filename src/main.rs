@@ -1,3 +1,7 @@
+mod tls;
+#[cfg(test)]
+mod tls_tests;
+
 pub mod echopb {
     #![allow(clippy::pedantic, clippy::nursery)]
     tonic::include_proto!("echopb");
@@ -8,6 +12,7 @@ use std::io::BufReader;
 use std::io::Write;
 use std::net::TcpListener;
 use std::net::TcpStream;
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -66,6 +71,10 @@ async fn tokio_burn_cpu(amount: Duration, spawn_blocking: bool) {
 #[command(version, about, long_about = None)]
 #[allow(clippy::struct_field_names)]
 struct Args {
+    /// Enable TLS on all listeners with a generated self-signed certificate.
+    #[arg(long)]
+    tls: bool,
+
     /// Address to listen on for the gRPC server.
     #[arg(long, default_value = "127.0.0.1:8003")]
     tcp_thread_listen_addr: String,
@@ -169,6 +178,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
 
     raise_nofile_rlimit()?;
+    let tls_config = if args.tls {
+        println!("generating self-signed TLS certificate (rustls, aws-lc-rs defaults) ...");
+        Some(tls::server_config()?.0)
+    } else {
+        None
+    };
 
     println!(
         "listening for TCP thread connections on {} ...",
@@ -176,8 +191,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let tcp_thread_listener = TcpListener::bind(args.tcp_thread_listen_addr)?;
 
-    let thread_server_handle =
-        thread::spawn(move || run_thread_server(tcp_thread_listener, args.burn_cpu_amount));
+    let thread_tls_config = tls_config.clone();
+    let thread_server_handle = thread::spawn(move || {
+        run_thread_server(
+            tcp_thread_listener,
+            args.burn_cpu_amount,
+            thread_tls_config.as_ref(),
+        )
+    });
 
     let tokio_handle = thread::spawn(move || {
         run_tokio(
@@ -186,6 +207,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             args.disable_lifo_slot,
             args.burn_cpu_amount,
             args.handle_spawn_blocking,
+            tls_config,
         )
     });
 
@@ -217,6 +239,7 @@ fn run_tokio(
     disable_lifo_slot: bool,
     burn_cpu_amount: Duration,
     handle_spawn_blocking: bool,
+    tls_config: Option<Arc<rustls::ServerConfig>>,
 ) -> Result<(), ErrorMessageOnly> {
     // Equivalent to tokio::runtime::Runtime::new()
     let mut builder = tokio::runtime::Builder::new_multi_thread();
@@ -246,6 +269,7 @@ fn run_tokio(
             tcp_tokio_listen_addr,
             burn_cpu_amount,
             handle_spawn_blocking,
+            tls_config,
         )
         .await
     })?;
@@ -257,6 +281,7 @@ async fn tokio_main(
     tcp_tokio_listen_addr: String,
     burn_cpu_amount: Duration,
     handle_spawn_blocking: bool,
+    tls_config: Option<Arc<rustls::ServerConfig>>,
 ) -> Result<(), ErrorMessageOnly> {
     println!("listening for Tokio TCP on {tcp_tokio_listen_addr} ...");
     let tcp_tokio_parsed: std::net::SocketAddr = tcp_tokio_listen_addr.parse()?;
@@ -266,18 +291,24 @@ async fn tokio_main(
         tcp_tokio_listener,
         burn_cpu_amount,
         handle_spawn_blocking,
+        tls_config.clone(),
     ));
 
     println!("listening for gRPC on {grpc_listen_addr} ...");
-    let grpc_addr_parsed = grpc_listen_addr.parse()?;
+    let grpc_addr_parsed: std::net::SocketAddr = grpc_listen_addr.parse()?;
 
     // create the grpc wrappers and listen
     let echo_service = EchoService::new(burn_cpu_amount, handle_spawn_blocking);
     let echo_server = EchoServer::new(echo_service);
-    Server::builder()
-        .add_service(echo_server)
-        .serve(grpc_addr_parsed)
-        .await?;
+    let server = Server::builder().add_service(echo_server);
+    if let Some(config) = tls_config {
+        let listener = tokio::net::TcpListener::bind(grpc_addr_parsed).await?;
+        server
+            .serve_with_incoming(tls::grpc_incoming(listener, config))
+            .await?;
+    } else {
+        server.serve(grpc_addr_parsed).await?;
+    }
 
     match tokio_tcp_echo_handle.await {
         Ok(echo_result) => match echo_result {
@@ -292,52 +323,66 @@ async fn tokio_echo_server(
     tcp_tokio_listener: tokio::net::TcpListener,
     burn_cpu_amount: Duration,
     handle_spawn_blocking: bool,
+    tls_config: Option<Arc<rustls::ServerConfig>>,
 ) -> Result<(), std::io::Error> {
     loop {
         let (connection, _) = tcp_tokio_listener.accept().await?;
-        tokio::spawn(tokio_echo_connection_no_err(
-            connection,
-            burn_cpu_amount,
-            handle_spawn_blocking,
-        ));
+        let config = tls_config.clone();
+        tokio::spawn(async move {
+            let result = if let Some(config) = config {
+                match tls::accept(connection, config, "Tokio TCP").await {
+                    Ok(connection) => {
+                        tokio_echo_connection(connection, burn_cpu_amount, handle_spawn_blocking)
+                            .await
+                    }
+                    Err(error) => Err(error),
+                }
+            } else {
+                tokio_echo_connection(connection, burn_cpu_amount, handle_spawn_blocking).await
+            };
+            if let Err(error) = result {
+                eprintln!("Tokio echo connection failed: {error}");
+            }
+        });
     }
 }
 
-async fn tokio_echo_connection_no_err(
-    connection: tokio::net::TcpStream,
-    burn_cpu_amount: Duration,
-    handle_spawn_blocking: bool,
-) {
-    match tokio_echo_connection(connection, burn_cpu_amount, handle_spawn_blocking).await {
-        Ok(()) => {}
-        Err(err) => {
-            panic!("tokio echo connection failed: {err}");
-        }
-    }
-}
-
-async fn tokio_echo_connection(
-    connection: tokio::net::TcpStream,
+async fn tokio_echo_connection<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    connection: S,
     burn_cpu_amount: Duration,
     handle_spawn_blocking: bool,
 ) -> Result<(), tokio::io::Error> {
-    let (read_connection, mut write_connection) = connection.into_split();
-    let mut reader = tokio::io::BufReader::with_capacity(TCP_INITIAL_BUFFER_BYTES, read_connection);
+    let mut reader = tokio::io::BufReader::with_capacity(TCP_INITIAL_BUFFER_BYTES, connection);
     let mut buf = String::new();
     loop {
         buf.clear();
-        reader.read_line(&mut buf).await?;
+        match reader.read_line(&mut buf).await {
+            // Echo is newline-framed. An abrupt TLS disconnect between complete
+            // messages is harmless; a truncated message must still be rejected.
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof && buf.is_empty() => {
+                return Ok(());
+            }
+            result => {
+                result?;
+            }
+        }
         if buf.is_empty() {
             // connection closed: stop echoing
             break;
         }
-        assert!(buf.ends_with('\n'));
+        if !buf.ends_with('\n') {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "incomplete echo line",
+            ));
+        }
 
         tokio_burn_cpu(burn_cpu_amount, handle_spawn_blocking).await;
-        write_connection.write_all(buf.as_bytes()).await?;
+        reader.get_mut().write_all(buf.as_bytes()).await?;
+        reader.get_mut().flush().await?;
     }
 
-    Ok(())
+    reader.get_mut().shutdown().await
 }
 
 #[derive(Debug)]
@@ -388,17 +433,46 @@ impl From<tonic::transport::Error> for ErrorMessageOnly {
 fn run_thread_server(
     listener: TcpListener,
     burn_cpu_amount: Duration,
+    tls_config: Option<&Arc<rustls::ServerConfig>>,
 ) -> Result<(), ErrorMessageOnly> {
     for connection_result in listener.incoming() {
         let connection = connection_result?;
-        thread::spawn(move || run_thread_echo_no_errors(connection, burn_cpu_amount));
+        let config = tls_config.cloned();
+        thread::spawn(move || {
+            if let Err(error) = run_thread_connection(connection, burn_cpu_amount, config) {
+                eprintln!("thread echo connection failed: {error}");
+            }
+        });
     }
     drop(listener);
     Ok(())
 }
 
-fn run_thread_echo_no_errors(connection: TcpStream, burn_cpu_amount: Duration) {
-    run_thread_echo(connection, burn_cpu_amount).expect("echo thread must not return an error");
+fn run_thread_connection(
+    socket: TcpStream,
+    burn_cpu_amount: Duration,
+    config: Option<Arc<rustls::ServerConfig>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(config) = config {
+        socket.set_read_timeout(Some(tls::HANDSHAKE_TIMEOUT))?;
+        socket.set_write_timeout(Some(tls::HANDSHAKE_TIMEOUT))?;
+        let mut connection = rustls::ServerConnection::new(config)?;
+        while connection.is_handshaking() {
+            connection.complete_io(&mut &socket)?;
+        }
+        socket.set_read_timeout(None)?;
+        socket.set_write_timeout(None)?;
+        tls::log_negotiated("thread TCP", &connection);
+        let mut stream = rustls::StreamOwned::new(connection, socket);
+        run_thread_echo(&mut stream, burn_cpu_amount)?;
+        stream.conn.send_close_notify();
+        // All echo data has already been flushed. The peer may have closed its
+        // socket, so failure to send this final close notification is harmless.
+        let _ = stream.flush();
+    } else {
+        run_thread_echo(socket, burn_cpu_amount)?;
+    }
+    Ok(())
 }
 
 /// Uses user CPU time until amount time has passed. Does nothing if amount <= 0.
@@ -411,25 +485,37 @@ fn burn_cpu(amount: Duration) {
     }
 }
 
-fn run_thread_echo(
-    mut connection: TcpStream,
+fn run_thread_echo<S: std::io::Read + Write>(
+    connection: S,
     burn_cpu_amount: Duration,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let reader_connection = connection.try_clone()?;
-    let mut reader = BufReader::with_capacity(TCP_INITIAL_BUFFER_BYTES, reader_connection);
+) -> Result<(), std::io::Error> {
+    let mut reader = BufReader::with_capacity(TCP_INITIAL_BUFFER_BYTES, connection);
     let mut buf = String::new();
     loop {
         buf.clear();
-        reader.read_line(&mut buf)?;
+        match reader.read_line(&mut buf) {
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof && buf.is_empty() => {
+                return Ok(());
+            }
+            result => {
+                result?;
+            }
+        }
         if buf.is_empty() {
             // connection closed: stop echoing
             break;
         }
-        assert!(buf.ends_with('\n'));
+        if !buf.ends_with('\n') {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "incomplete echo line",
+            ));
+        }
 
         burn_cpu(burn_cpu_amount);
 
-        connection.write_all(buf.as_bytes())?;
+        reader.get_mut().write_all(buf.as_bytes())?;
+        reader.get_mut().flush()?;
     }
 
     Ok(())
