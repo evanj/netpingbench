@@ -1,19 +1,87 @@
+use std::future::{Future, poll_fn};
 use std::io::{BufRead, BufReader, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use rustls::pki_types::CertificateDer;
 use rustls::{CipherSuite, ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-use tonic::transport::{ClientTlsConfig, Endpoint, Server};
+use tonic::transport::{ClientTlsConfig, Endpoint};
 
 use crate::echopb::EchoRequest;
 use crate::echopb::echo_client::EchoClient;
-use crate::echopb::echo_server::EchoServer;
-use crate::{EchoService, tls};
+use crate::tls;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn start_grpc_server(
+    tls_config: Option<tls::ServerTls>,
+) -> (
+    SocketAddr,
+    tokio::task::JoinHandle<Result<(), tonic::transport::Error>>,
+) {
+    let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = reservation.local_addr().unwrap();
+    let mut server = Box::pin(crate::serve_grpc(addr, Duration::ZERO, false, tls_config));
+    // Release the port and poll serve immediately, before yielding to another task.
+    // Its first poll binds the listener, so clients need no readiness sleeps.
+    drop(reservation);
+    poll_fn(|cx| {
+        assert!(
+            server.as_mut().poll(cx).is_pending(),
+            "gRPC server exited during startup"
+        );
+        Poll::Ready(())
+    })
+    .await;
+    (addr, tokio::spawn(server))
+}
+
+// Tonic's serve() keeps accepted sockets private. Inspect our process's TCP
+// sockets through /dev/fd (available on macOS and Linux), without changing options.
+fn assert_server_nodelay(addr: SocketAddr) {
+    let descriptors: Vec<i32> = std::fs::read_dir("/dev/fd")
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .filter_map(|name| name.to_str()?.parse().ok())
+        .collect();
+    let mut connections = 0;
+    for descriptor in descriptors {
+        // SAFETY: dup accepts any integer descriptor, returning an error if it
+        // has closed. Owning the duplicate prevents races with concurrent closes.
+        let duplicate = unsafe { libc::dup(descriptor) };
+        if duplicate < 0 {
+            continue;
+        }
+        // SAFETY: dup returned a new, valid descriptor that we now own.
+        let owned = unsafe { OwnedFd::from_raw_fd(duplicate) };
+        let mut nodelay: libc::c_int = 0;
+        let mut length = libc::socklen_t::try_from(size_of_val(&nodelay)).unwrap();
+        // SAFETY: both output pointers refer to valid, correctly sized values.
+        // Non-TCP descriptors return an error and are skipped.
+        let result = unsafe {
+            libc::getsockopt(
+                owned.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_NODELAY,
+                (&raw mut nodelay).cast(),
+                &raw mut length,
+            )
+        };
+        if result != 0 {
+            continue;
+        }
+        let socket = TcpStream::from(owned);
+        if socket.local_addr().ok() == Some(addr) && socket.peer_addr().is_ok() {
+            connections += 1;
+            assert_ne!(nodelay, 0, "TCP_NODELAY disabled on server socket {addr}");
+        }
+    }
+    assert!(connections > 0, "no accepted TCP sockets found for {addr}");
+}
 
 fn messages() -> Vec<String> {
     vec![
@@ -59,7 +127,9 @@ fn blocking_echo<S: std::io::Read + Write>(stream: &mut S) {
 #[test]
 fn thread_echo_plaintext_and_tls_reconnects() {
     for enabled in [false, true] {
-        let (config, certificate) = tls::server_config().unwrap();
+        let tls = tls::server_config().unwrap();
+        let certificate = tls.certificate();
+        let config = tls.tcp_config;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
@@ -102,6 +172,7 @@ fn thread_echo_plaintext_and_tls_reconnects() {
                 .unwrap();
                 let mut stream = StreamOwned::new(client, socket);
                 blocking_echo(&mut stream);
+                assert_server_nodelay(addr);
                 assert_eq!(
                     stream.conn.protocol_version(),
                     Some(rustls::ProtocolVersion::TLSv1_3)
@@ -116,6 +187,7 @@ fn thread_echo_plaintext_and_tls_reconnects() {
                 } // The second connection closes without TLS close_notify.
             } else {
                 blocking_echo(&mut socket);
+                assert_server_nodelay(addr);
                 socket.shutdown(Shutdown::Write).unwrap();
             }
         }
@@ -140,7 +212,9 @@ fn thread_echo_plaintext_and_tls_reconnects() {
 async fn tokio_echo_plaintext_and_tls_reconnects() {
     tokio::time::timeout(TEST_TIMEOUT, async {
         for enabled in [false, true] {
-            let (config, certificate) = tls::server_config().unwrap();
+            let tls = tls::server_config().unwrap();
+            let certificate = tls.certificate();
+            let config = tls.tcp_config;
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let server = tokio::spawn(crate::tokio_echo_server(
@@ -175,10 +249,12 @@ async fn tokio_echo_plaintext_and_tls_reconnects() {
                         CipherSuite::TLS13_AES_128_GCM_SHA256
                     );
                     async_echo(&mut stream).await;
+                    assert_server_nodelay(addr);
                     stream.shutdown().await.unwrap();
                 } else {
                     let mut socket = socket;
                     async_echo(&mut socket).await;
+                    assert_server_nodelay(addr);
                     socket.shutdown().await.unwrap();
                 }
             }
@@ -214,7 +290,9 @@ async fn async_echo<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(str
 async fn tokio_tls_abrupt_eof_only_allowed_between_messages() {
     tokio::time::timeout(TEST_TIMEOUT, async {
         for truncated in [false, true] {
-            let (config, certificate) = tls::server_config().unwrap();
+            let tls = tls::server_config().unwrap();
+            let certificate = tls.certificate();
+            let config = tls.tcp_config;
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let server = tokio::spawn(async move {
@@ -249,26 +327,9 @@ async fn tokio_tls_abrupt_eof_only_allowed_between_messages() {
 async fn grpc_plaintext_and_tls_reconnects() {
     tokio::time::timeout(TEST_TIMEOUT, async {
         for enabled in [false, true] {
-            let (config, certificate) = tls::server_config().unwrap();
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let server = tokio::spawn(async move {
-                let server = Server::builder()
-                    .add_service(EchoServer::new(EchoService::new(Duration::ZERO, false)));
-                if enabled {
-                    server
-                        .serve_with_incoming(tls::grpc_incoming(listener, config))
-                        .await
-                        .unwrap();
-                } else {
-                    server
-                        .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(
-                            listener,
-                        ))
-                        .await
-                        .unwrap();
-                }
-            });
+            let tls = tls::server_config().unwrap();
+            let certificate = tls.certificate();
+            let (addr, server) = start_grpc_server(enabled.then_some(tls)).await;
             let idle = tokio::net::TcpStream::connect(addr).await.unwrap();
             if enabled {
                 let mut bad = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -293,6 +354,7 @@ async fn grpc_plaintext_and_tls_reconnects() {
                         .await
                         .unwrap();
                     assert_eq!(response.into_inner().output, input);
+                    assert_server_nodelay(addr);
                 }
             }
             drop(idle);
@@ -309,12 +371,14 @@ async fn tls_follows_client_cipher_preference_and_negotiates_h2() {
         CipherSuite::TLS13_AES_128_GCM_SHA256,
         CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
     ] {
-        let (config, certificate) = tls::server_config().unwrap();
+        let tls = tls::server_config().unwrap();
+        let certificate = tls.certificate();
+        let config = tls.tcp_config;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
-            let stream = tls::accept(socket, config, "gRPC").await.unwrap();
+            let stream = tls::accept(socket, config, "Tokio TCP").await.unwrap();
             assert_eq!(
                 stream
                     .get_ref()
@@ -344,4 +408,35 @@ async fn tls_follows_client_cipher_preference_and_negotiates_h2() {
         );
         server.await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn grpc_tls_follows_client_cipher_preference_and_negotiates_h2() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        for preferred in [
+            CipherSuite::TLS13_AES_128_GCM_SHA256,
+            CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+        ] {
+            let tls = tls::server_config().unwrap();
+            let certificate = tls.certificate();
+            let (addr, server) = start_grpc_server(Some(tls)).await;
+            let mut config = (*client_config(certificate, preferred)).clone();
+            config.alpn_protocols = vec![b"h2".to_vec()];
+            let socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let stream = tokio_rustls::TlsConnector::from(Arc::new(config))
+                .connect("localhost".try_into().unwrap(), socket)
+                .await
+                .unwrap();
+            let session = stream.get_ref().1;
+            assert_eq!(
+                session.negotiated_cipher_suite().unwrap().suite(),
+                preferred
+            );
+            assert_eq!(session.alpn_protocol(), Some(b"h2".as_slice()));
+            assert_server_nodelay(addr);
+            server.abort();
+        }
+    })
+    .await
+    .expect("gRPC TLS handshakes must finish");
 }

@@ -26,7 +26,7 @@ use tokio::io::AsyncWriteExt;
 use tonic::Request;
 use tonic::Response;
 use tonic::Status;
-use tonic::transport::Server;
+use tonic::transport::{Server, ServerTlsConfig};
 
 // Same as the Go version
 const TCP_INITIAL_BUFFER_BYTES: usize = 4096;
@@ -180,7 +180,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     raise_nofile_rlimit()?;
     let tls_config = if args.tls {
         println!("generating self-signed TLS certificate (rustls, aws-lc-rs defaults) ...");
-        Some(tls::server_config()?.0)
+        Some(tls::server_config()?)
     } else {
         None
     };
@@ -191,7 +191,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let tcp_thread_listener = TcpListener::bind(args.tcp_thread_listen_addr)?;
 
-    let thread_tls_config = tls_config.clone();
+    let thread_tls_config = tls_config.as_ref().map(|tls| tls.tcp_config.clone());
     let thread_server_handle = thread::spawn(move || {
         run_thread_server(
             tcp_thread_listener,
@@ -239,7 +239,7 @@ fn run_tokio(
     disable_lifo_slot: bool,
     burn_cpu_amount: Duration,
     handle_spawn_blocking: bool,
-    tls_config: Option<Arc<rustls::ServerConfig>>,
+    tls_config: Option<tls::ServerTls>,
 ) -> Result<(), ErrorMessageOnly> {
     // Equivalent to tokio::runtime::Runtime::new()
     let mut builder = tokio::runtime::Builder::new_multi_thread();
@@ -281,7 +281,7 @@ async fn tokio_main(
     tcp_tokio_listen_addr: String,
     burn_cpu_amount: Duration,
     handle_spawn_blocking: bool,
-    tls_config: Option<Arc<rustls::ServerConfig>>,
+    tls_config: Option<tls::ServerTls>,
 ) -> Result<(), ErrorMessageOnly> {
     println!("listening for Tokio TCP on {tcp_tokio_listen_addr} ...");
     let tcp_tokio_parsed: std::net::SocketAddr = tcp_tokio_listen_addr.parse()?;
@@ -291,24 +291,19 @@ async fn tokio_main(
         tcp_tokio_listener,
         burn_cpu_amount,
         handle_spawn_blocking,
-        tls_config.clone(),
+        tls_config.as_ref().map(|tls| tls.tcp_config.clone()),
     ));
 
     println!("listening for gRPC on {grpc_listen_addr} ...");
     let grpc_addr_parsed: std::net::SocketAddr = grpc_listen_addr.parse()?;
 
-    // create the grpc wrappers and listen
-    let echo_service = EchoService::new(burn_cpu_amount, handle_spawn_blocking);
-    let echo_server = EchoServer::new(echo_service);
-    let server = Server::builder().add_service(echo_server);
-    if let Some(config) = tls_config {
-        let listener = tokio::net::TcpListener::bind(grpc_addr_parsed).await?;
-        server
-            .serve_with_incoming(tls::grpc_incoming(listener, config))
-            .await?;
-    } else {
-        server.serve(grpc_addr_parsed).await?;
-    }
+    serve_grpc(
+        grpc_addr_parsed,
+        burn_cpu_amount,
+        handle_spawn_blocking,
+        tls_config,
+    )
+    .await?;
 
     match tokio_tcp_echo_handle.await {
         Ok(echo_result) => match echo_result {
@@ -319,6 +314,29 @@ async fn tokio_main(
     }
 }
 
+async fn serve_grpc(
+    addr: std::net::SocketAddr,
+    burn_cpu_amount: Duration,
+    handle_spawn_blocking: bool,
+    tls_config: Option<tls::ServerTls>,
+) -> Result<(), tonic::transport::Error> {
+    let mut builder = Server::builder();
+    if let Some(config) = tls_config {
+        builder = builder.tls_config(
+            ServerTlsConfig::new()
+                .identity(config.identity())
+                .timeout(tls::HANDSHAKE_TIMEOUT),
+        )?;
+    }
+    builder
+        .add_service(EchoServer::new(EchoService::new(
+            burn_cpu_amount,
+            handle_spawn_blocking,
+        )))
+        .serve(addr)
+        .await
+}
+
 async fn tokio_echo_server(
     tcp_tokio_listener: tokio::net::TcpListener,
     burn_cpu_amount: Duration,
@@ -327,6 +345,8 @@ async fn tokio_echo_server(
 ) -> Result<(), std::io::Error> {
     loop {
         let (connection, _) = tcp_tokio_listener.accept().await?;
+        // set nodelay for low latency
+        connection.set_nodelay(true)?;
         let config = tls_config.clone();
         tokio::spawn(async move {
             let result = if let Some(config) = config {
@@ -453,6 +473,8 @@ fn run_thread_connection(
     burn_cpu_amount: Duration,
     config: Option<Arc<rustls::ServerConfig>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // set nodelay for low latency
+    socket.set_nodelay(true)?;
     if let Some(config) = config {
         socket.set_read_timeout(Some(tls::HANDSHAKE_TIMEOUT))?;
         socket.set_write_timeout(Some(tls::HANDSHAKE_TIMEOUT))?;

@@ -24,8 +24,9 @@ server IP. This measures encryption overhead without server authentication.
 TLS uses Rustls with AWS-LC and its default protocol versions/cipher suites.
 The server follows the client's cipher preference order. The Go client prefers
 TLS 1.3 AES-128-GCM when AES hardware is available and ChaCha20-Poly1305 otherwise;
-no cipher profile flag is needed. Each listener logs the TLS version, cipher,
-and ALPN of its first successful handshake. Omit `--tls` for plaintext.
+no cipher profile flag is needed. The raw TCP listeners log the TLS version, cipher,
+and ALPN of their first successful handshake. gRPC uses tonic's built-in TLS
+listener and default TCP settings. Omit `--tls` for plaintext.
 
 ## Automated localhost sweeps
 
