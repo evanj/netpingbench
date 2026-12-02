@@ -18,9 +18,11 @@ import (
 	"log/slog"
 	"math"
 	"math/big"
+	mathrand "math/rand/v2"
 	"net"
 	"os"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -32,7 +34,6 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 )
 
-const echoMessage = "ping"
 const tcpInitialBufferBytes = 4096
 
 type echoServer struct {
@@ -59,6 +60,7 @@ func main() {
 		"use a new TCP connection for each request")
 	tls := flag.Bool("tls", false, "generate a self-signed TLS certificate and test TLS")
 	protocol := flag.String("protocol", "all", "client protocol to benchmark: all, tcp, or grpc")
+	payloadLen := flag.Int("payload-len", 64, "client echo payload size (bytes)")
 	grpcPort := flag.Int("grpcPort", 8002, "port for gRPC echo requests")
 	runDuration := flag.Duration("runDuration", 10*time.Second, "time to run the throughput test")
 	remoteAddr := flag.String("remoteAddr", "",
@@ -82,6 +84,10 @@ func main() {
 			panic(err)
 		}
 		return
+	}
+	if *payloadLen < 0 {
+		fmt.Fprintf(os.Stderr, "ERROR: --payload-len=%d; must be >= 0\n", *payloadLen)
+		os.Exit(1)
 	}
 	if *grpcChannels < 1 {
 		fmt.Fprintf(os.Stderr, "ERROR: --grpcChannels=%d; must be >= 1\n", *grpcChannels)
@@ -115,18 +121,17 @@ func main() {
 	if *grpcChannelsEnd == 0 {
 		*grpcChannelsEnd = *grpcChannels
 	}
-
 	if *protocol == "all" || *protocol == "tcp" {
 		if err := runTCPThroughputBenchmark(
 			*remoteAddr, *tcpPort, *tls, *throughputThreads, *throughputThreadsEnd, *runDuration,
-			"tcp", *tcpNewConnectionPerRequest); err != nil {
+			"tcp", *tcpNewConnectionPerRequest, *payloadLen); err != nil {
 			slog.Error("TCP benchmark failed", "error", err)
 			os.Exit(1)
 		}
 		if *otherTCPPort != 0 {
 			if err := runTCPThroughputBenchmark(
 				*remoteAddr, *otherTCPPort, *tls, *throughputThreads, *throughputThreadsEnd, *runDuration,
-				"other_tcp", *tcpNewConnectionPerRequest); err != nil {
+				"other_tcp", *tcpNewConnectionPerRequest, *payloadLen); err != nil {
 				slog.Error("other TCP benchmark failed", "error", err)
 				os.Exit(1)
 			}
@@ -135,16 +140,31 @@ func main() {
 
 	if *protocol == "all" || *protocol == "grpc" {
 		if err := runGRPCThroughputBenchmark(*remoteAddr, *grpcPort, *tls,
-			*throughputThreads, *throughputThreadsEnd, *runDuration, *grpcChannels, *grpcChannelsEnd); err != nil {
+			*throughputThreads, *throughputThreadsEnd, *runDuration, *grpcChannels, *grpcChannelsEnd, *payloadLen); err != nil {
 			slog.Error("gRPC benchmark failed", "error", err)
 			os.Exit(1)
 		}
 	}
 }
 
+// newEchoMessage returns a string of length payloadLen filled with visible ASCII bytes: the
+// inclusive range [0x21, 0x7e].
+func newEchoMessage(payloadLen int) string {
+	const minVisible = 0x21
+	const maxVisibleInclusive = 0x7E
+
+	out := strings.Builder{}
+	out.Grow(payloadLen)
+	for range payloadLen {
+		const numInRange = maxVisibleInclusive - minVisible + 1
+		out.WriteByte(byte(mathrand.IntN(numInRange) + minVisible))
+	}
+	return out.String()
+}
+
 func runTCPThroughputBenchmark(
 	addr string, port int, tlsEnabled bool, numClientsStart int, numClientsEnd int,
-	runDuration time.Duration, label string, tcpNewConnections bool,
+	runDuration time.Duration, label string, tcpNewConnections bool, payloadLen int,
 ) error {
 	// TCP test: need separate connections for each thread
 	var clients []echoClient
@@ -155,12 +175,12 @@ func runTCPThroughputBenchmark(
 		}
 		clients = append(clients, client)
 	}
-	return runThroughputSweep(clients, numClientsStart, numClientsEnd, runDuration, label, nil)
+	return runThroughputSweep(clients, numClientsStart, numClientsEnd, runDuration, label, nil, payloadLen)
 }
 
 func runGRPCThroughputBenchmark(
 	addr string, port int, tlsEnabled bool, numClientsStart int, numClientsEnd int,
-	runDuration time.Duration, grpcChannelsStart int, grpcChannelsEnd int,
+	runDuration time.Duration, grpcChannelsStart int, grpcChannelsEnd int, payloadLen int,
 ) error {
 	// gRPC test: share a number of channels
 	var channels []echoClient
@@ -182,7 +202,7 @@ func runGRPCThroughputBenchmark(
 		// numClientsStart must be >= grpcChannels: otherwise we are using fewer channels
 		numClientsStartThisRun := max(grpcChannels, numClientsStart)
 		err := runThroughputSweep(
-			clients, numClientsStartThisRun, numClientsEnd, runDuration, "grpc", grpcChannelsAttr,
+			clients, numClientsStartThisRun, numClientsEnd, runDuration, "grpc", grpcChannelsAttr, payloadLen,
 		)
 		if err != nil {
 			return err
@@ -196,13 +216,14 @@ type clientStats struct {
 	latencyDistribution *trivialstats.Distribution
 }
 
-func runThroughputClient(client echoClient, requestsChan chan<- clientStats, exit *atomic.Bool) {
+func runThroughputClient(client echoClient, requestsChan chan<- clientStats, exit *atomic.Bool, payloadLen int) {
+	message := newEchoMessage(payloadLen)
 	ctx := context.Background()
 	requests := 0
 	latencyDistribution := trivialstats.NewDistribution()
 	for !exit.Load() {
 		start := time.Now()
-		err := client.Echo(ctx, echoMessage)
+		err := client.Echo(ctx, message)
 		requestLatency := time.Since(start)
 		if err != nil {
 			panic(err)
@@ -219,7 +240,7 @@ func runThroughputClient(client echoClient, requestsChan chan<- clientStats, exi
 
 func runThroughputSweep(
 	clients []echoClient, numClientsStart int, numClientsEnd int, runDuration time.Duration,
-	label string, extraAttrs []slog.Attr,
+	label string, extraAttrs []slog.Attr, payloadLen int,
 ) error {
 
 	if !(numClientsStart <= numClientsEnd) {
@@ -233,7 +254,7 @@ func runThroughputSweep(
 	}
 
 	for numClients := numClientsStart; numClients <= numClientsEnd; numClients *= 2 {
-		err := runThroughputBenchmark(clients[0:numClients], runDuration, label, extraAttrs)
+		err := runThroughputBenchmark(clients[0:numClients], runDuration, label, extraAttrs, payloadLen)
 		if err != nil {
 			return err
 		}
@@ -242,7 +263,7 @@ func runThroughputSweep(
 }
 
 func runThroughputBenchmark(
-	clients []echoClient, runDuration time.Duration, label string, extraAttrs []slog.Attr,
+	clients []echoClient, runDuration time.Duration, label string, extraAttrs []slog.Attr, payloadLen int,
 ) error {
 
 	startUsage := unix.Rusage{}
@@ -251,7 +272,7 @@ func runThroughputBenchmark(
 	requestsChan := make(chan clientStats)
 	exit := &atomic.Bool{}
 	for _, client := range clients {
-		go runThroughputClient(client, requestsChan, exit)
+		go runThroughputClient(client, requestsChan, exit, payloadLen)
 	}
 
 	err1 := unix.Getrusage(unix.RUSAGE_SELF, &startUsage)
@@ -281,6 +302,7 @@ func runThroughputBenchmark(
 	slogAttrs := []slog.Attr{
 		slog.String("label", label),
 		slog.Int("threads", len(clients)),
+		slog.Int("payload_len", payloadLen),
 		slog.Float64("requests_per_sec", float64(total.requests)/runDuration.Seconds()),
 		slog.Duration("client_cpu_time", clientCPU),
 		slog.Float64("client_cpu_avg_cores", clientCPU.Seconds()/runDuration.Seconds()),
@@ -450,6 +472,7 @@ func handleTCPEchoConnection(conn net.Conn) {
 	defer conn.Close()
 
 	scanner := bufio.NewScanner(conn)
+	scanner.Buffer(make([]byte, tcpInitialBufferBytes), math.MaxInt)
 	for scanner.Scan() {
 		line := scanner.Bytes()
 		line = append(line, '\n')

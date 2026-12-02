@@ -4,11 +4,24 @@ import (
 	"context"
 	"crypto/tls"
 	"net"
-	"strconv"
 	"sync"
 	"testing"
 	"time"
 )
+
+func TestEchoPayload(t *testing.T) {
+	for _, size := range []int{0, 1, 4, 64, 65_536} {
+		payload := newEchoMessage(size)
+		if len(payload) != size {
+			t.Fatalf("size %d: got %d bytes", size, len(payload))
+		}
+		for _, b := range []byte(payload) {
+			if b < 0x21 || b > 0x7E {
+				t.Fatalf("size %d: byte %#x outside visible ASCII", size, b)
+			}
+		}
+	}
+}
 
 func TestTCPEchoClientMultipleRequests(t *testing.T) {
 	for _, tc := range []struct {
@@ -65,12 +78,17 @@ func TestTCPEchoClientMultipleRequests(t *testing.T) {
 				t.Fatalf("create client: %v", err)
 			}
 			t.Cleanup(func() { client.conn.Close() })
-			for request := 1; request <= 2; request++ {
+			// Cross both the initial buffer size and Scanner's former 64 KiB limit.
+			for _, size := range []int{0, 64, 4096, 65_536} {
+				payload := newEchoMessage(size)
 				if err := client.conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
 					t.Fatal(err)
 				}
-				if err := client.Echo(context.Background(), "ping "+strconv.Itoa(request)); err != nil {
-					t.Fatalf("echo request %d failed: %v", request, err)
+				if err := client.Echo(context.Background(), payload); err != nil {
+					t.Fatalf("echo payload size %d failed: %v", size, err)
+				}
+				if string(client.buf) != payload+"\n" {
+					t.Fatalf("echo payload size %d: reply differs", size)
 				}
 			}
 		})
