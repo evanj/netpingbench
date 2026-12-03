@@ -1,40 +1,50 @@
 # netpingbench: TCP and gRPC echo benchmark in Go and Rust
 
-This is an attempt to compare "out of the box" performance for small network request/response using TCP and gRPC in Go and Rust, on a modest cloud server: 8 cores/16 threads. I used AMD's latest CPU: AMD EPYC 9004 series, which uses Zen4 or Zen4c cores (aka AMD 4th generation, specifically Google Cloud's C3D machine type). My understanding is that as of 2024-06, this is the CPU with the best single core performance, so I'm hoping this is representative of what systems will look like over the next few years. This benchmark is a client/server "echo": where the client sends a small amount of data in a request, and the server sends it back. It should test how efficiently these runtimes use the operating system, since nearly all the CPU time is spent doing network I/O.
+This project compares "out of the box" performance for small network request/response using TCP and gRPC in Go and Rust, on a modest cloud server: 8 cores. I used Google's latest ARM: Google C4A instance which is a Neoverse-V2 CPU. This is a pretty recent ARM CPU with excellent performance per dollar. I think it is representative of reasonable systems in 2026. This benchmark is a client/server "echo": where the client sends 64 bytes of data in a request, and the server sends it back. The benchmark nearly fully utilizes the server's CPU. The client machine used 32 cores to ensure it was not a bottleneck.
+
+I tested GCP n4d (AMD Zen5), c4a (Arm Neoverse-V2), n4a (Arm Neoverse N3). The brief summary is Rust is faster than Go but it is usually very close. For performance: n4d > c4a > n4a (usually). In terms of performance/$: n4d > n4a > c4a (usually). IMO this is very impressive for the AMD Zen5 CPU: It has 4 cores / 8 threads, instead of 8 cores, but is still the overall performance winner and also performance/$ winner.
 
 
-## Rust TLS
+## Results Summary 2026 Google C4A-highcpu-8 / Arm Neoverse-V2 8 Cores
 
-Pass `--tls` to enable TLS on all three Rust listeners (threaded TCP on 8003,
-Tokio TCP on 8004, and gRPC on 8005). One self-signed ECDSA P-256 certificate is
-generated at startup and shared by the listeners. No certificate files are needed.
+I am reporting results with TLS on, since I expect that is the most important configuration.
 
-```sh
-cargo run --release -- --tls
-# In another terminal; add --otherTCPPort=8004 to also measure Tokio TCP:
-go run ./gonetpingbench --remoteAddr=127.0.0.1 --tcpPort=8003 --grpcPort=8005 --tls
-```
+* TCP: Rust Tokio: 1129k reqs/sec; Rust Threads: 1015k reqs/sec; Go: 955k reqs/sec
+* gRPC: Rust: 476k reqs/sec; Go: 438k reqs/sec
 
-For separate VMs, bind the Rust listeners to the server's reachable interface
-using the existing listen-address flags and pass that IP as the Go client's
-`--remoteAddr`. The Go benchmark client accepts the self-signed certificate
-without verifying its issuer or hostname, so it also works with an arbitrary
-server IP. This measures encryption overhead without server authentication.
+TLS: Decreases peak throughput by ~~5%, although for Go gRPC, it actually improved throughput. At low concurrency, TLS adds about 5 us of RTT latency. For an end-to-end workload, I think this is pretty minimal.
 
-TLS uses Rustls with AWS-LC and its default protocol versions/cipher suites.
-The server follows the client's cipher preference order. The Go client prefers
-TLS 1.3 AES-128-GCM when AES hardware is available and ChaCha20-Poly1305 otherwise;
-no cipher profile flag is needed. The raw TCP listeners log the TLS version, cipher,
-and ALPN of their first successful handshake. gRPC uses tonic's built-in TLS
-listener and default TCP settings. Omit `--tls` for plaintext.
 
-## Automated localhost sweeps
+Additional observations:
 
-See [run_localhost_bench](run_localhost_bench/README.md) to run reproducible Go/Rust,
-TLS on/off, TCP/gRPC sweeps with a 4-server-CPU / 12-client-CPU split and generate
-interactive reports. The Go client supports `--protocol=all|tcp|grpc` for focused runs.
+* Rust LTO: substantially improved Rust gRPC throughput (+8%), but had a small impact on Tokio TCP (+3%), and no impact on Thread TCP. The gRPC version spends a fair amount of time in user space, while the TCP variants are mostly in kernel space.
+    * I tested LTO=thin/fat codegen-units=1/16. thin/16 was a win (+5%), thin/1 was better (+8%), and fat/* were basically the same as thin/1 (maybe slightly faster but within noise).
+* Rust target-cpu: neoverse-n1 seems slightly better than default, but targeting neoverse-v2 made no difference. Conclusion: Neoverse-n1 is good enough for this benchmark and this does not make a large difference.
+* A localhost benchmark with the server limited to 4 cores and the client running on 12 got comparable results. E.g. turning on LTO=thin had a very similar throughput increase.
+* GOARM64=v8.2: Extremely small but measurable improvement: +0.44%, 95% CI +0.08% to +0.91%.
+* Compared to the 2024 results (below) on an AMD Zen4 GCP c3d-highcpu-16 instance type: The AMD C3D has slightly better performance per core for TCP (~+10%), but worse for gRPC (-34%). Since c4a-highcpu-16 costs less, it is MUCH more cost efficient: +77% TCP requests/$, +260% gRPC requests/$. (Not a fair comparison since these experiments were done with very different software versions.) The LLM's theory is the c3d is better for TCP because the hyperthreads have more to do while waiting for RAM, while for gRPC there is enough computation the hyperthreads don't help much.
+* I got unlucky with one run, and had a pair of VMs in the same cloud zone with ~600 us network RTT. This resulted in lower performance on this benchmark, probably due to increased RTT and needing more concurrent requests to keep the server busy?
 
-## Results Summary
+
+## Results Summary 2026 Google N4D-highcpu-8 / AMD Zen5 Turin 4 Cores / 8 Thread
+
+This is a 4 core / 8 thread AMD CPU. Despite fewer cores, this performs quite a bit better than the c4a-highcpu-8: more than +50% extra throughput for TCP and Rust gRPC. For gRPC: Go is much worse than Rust on this CPU.
+
+* TCP: Rust Tokio: 1779k reqs/sec; Rust Threads: 1350k reqs/sec; Go: 1650k reqs/sec
+* gRPC: Rust: 724k reqs/sec; Go: 494k reqs/sec
+
+
+## Results Summary 2026 Google N4A-highcpu-8 / Arm Neoverse-N3 8 Cores
+
+The N4a actually had slightly better performance for Rust gRPC than the C4A.
+
+* TCP: Rust Tokio: 931k reqs/sec; Rust Threads: 1069k reqs/sec; Go: 888k reqs/sec
+* gRPC: Rust: 569k reqs/sec; Go: 463k reqs/sec
+
+
+## Previous Results Summary 2024 AMD EPYC 9004 / Zen4 / Google Cloud C3D
+
+Server: 8 core / 16 threads: AMD EPYC 9004 series, Zen4 cores, specifically Google Cloud's C3D machine type
 
 * Max TCP echo throughput: 1250k reqs/sec using Rust async tokio; 1140k reqs/sec using Go; 1000k reqs/sec using Rust threads.
 * Max gRPC throughput: 390k reqs/sec using Go, or 355k reqs/sec using Rust Tonic. Neither implementation uses all the available CPU, although they get close.
@@ -43,6 +53,14 @@ interactive reports. The Go client supports `--protocol=all|tcp|grpc` for focuse
 *TL;DR*: Max of about 1M reqs/sec using raw TCP, 500k reqs/sec using Go+gRPC, and 350k reqs/sec with Rust+Tonic gRPC. To scale gRPC you will need to use lots of connections, like at least 1 for every 4 CPU cores. Rust is about the same as Go in this benchmark, although Rust+Tonic gRPC is a bit slower than Go+gRPC.
 
 Rust+Tonic gRPC is quite a bit less efficient than Go+gRPC at parallelizing work. I only got about half the throughput I got with Go + gRPC.
+
+
+
+## Automated localhost sweeps
+
+See [run_localhost_bench](run_localhost_bench/README.md) to run reproducible Go/Rust,
+TLS on/off, TCP/gRPC sweeps with a 4-server-CPU / 12-client-CPU split and generate
+interactive reports. The Go client supports `--protocol=all|tcp|grpc` for focused runs.
 
 
 ## Benchmark details
