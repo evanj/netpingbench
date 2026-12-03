@@ -4,6 +4,12 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[profile.release]
+# lto="fat" may be +1-2% faster with grpc, but it was within noise. Thin compiles faster.
+# this is worth re-evaluating with future toolchains and/or larger benchmarks
+lto = "thin"
+codegen-units = 1
+
 [lints.clippy]
 nursery = "deny"
 pedantic = "deny"
